@@ -1,90 +1,161 @@
 import math
+import json
 import streamlit as st
-from groq import Groq
 
 st.set_page_config(page_title="PSX Stock Analyzer", page_icon="📊", layout="wide")
 
-st.title("📊 PSX Stock Analyzer")
-st.caption("Version 1 · Manual financial data entry · Educational research tool")
-st.info(
-    "This starter app uses figures you enter manually. It does not fetch live PSX data. "
-    "Its valuation and scoring rules are simplified and must be reviewed before making investment decisions."
-)
-
+# -----------------------------
+# Helpers
+# -----------------------------
 def safe_div(a, b):
-    return None if b in (0, None) else a / b
+    if a is None or b in (None, 0):
+        return None
+    return a / b
 
-def money(x):
+def fmt_money(x):
     return "N/A" if x is None or not math.isfinite(x) else f"Rs. {x:,.2f}"
 
-def pct(x):
+def fmt_pct(x):
     return "N/A" if x is None or not math.isfinite(x) else f"{x * 100:.1f}%"
+
+def fmt_multiple(x):
+    return "N/A" if x is None or not math.isfinite(x) else f"{x:.2f}x"
+
+def dcf_fcff(base_fcff, growth, wacc, terminal_growth, years, cash, debt, shares):
+    """Two-stage FCFF DCF. FCFF and balance-sheet figures are in Rs. million."""
+    if base_fcff is None or base_fcff <= 0:
+        return None, "Normalized FCFF must be positive."
+    if wacc <= terminal_growth:
+        return None, "WACC must be greater than terminal growth."
+    if shares <= 0:
+        return None, "Shares outstanding must be greater than zero."
+
+    pv_forecast = 0.0
+    for year in range(1, years + 1):
+        projected_fcff = base_fcff * ((1 + growth) ** year)
+        pv_forecast += projected_fcff / ((1 + wacc) ** year)
+
+    terminal_fcff = base_fcff * ((1 + growth) ** years) * (1 + terminal_growth)
+    terminal_value = terminal_fcff / (wacc - terminal_growth)
+    pv_terminal = terminal_value / ((1 + wacc) ** years)
+
+    enterprise_value = pv_forecast + pv_terminal
+    equity_value = enterprise_value + cash - debt
+    value_per_share = equity_value / shares
+    if not math.isfinite(value_per_share):
+        return None, "The DCF produced an invalid result."
+    return value_per_share, None
+
+def calculate_score(metrics):
+    """Weighted score normalized only over metrics that are actually available."""
+    rules = [
+        ("roe", 20, lambda x: 20 if x >= .15 else 12 if x >= .10 else 5 if x > 0 else 0),
+        ("net_margin", 15, lambda x: 15 if x >= .15 else 10 if x >= .08 else 5 if x > 0 else 0),
+        ("revenue_growth", 15, lambda x: 15 if x >= .10 else 10 if x >= .03 else 5 if x >= 0 else 0),
+        ("fcf_positive", 20, lambda x: 20 if x else 0),
+        ("debt_equity", 15, lambda x: 15 if x <= .5 else 10 if x <= 1 else 5 if x <= 2 else 0),
+        ("current_ratio", 15, lambda x: 15 if x >= 1.5 else 10 if x >= 1 else 5 if x >= .75 else 0),
+    ]
+    earned, available = 0.0, 0.0
+    for key, weight, fn in rules:
+        value = metrics.get(key)
+        if value is not None:
+            earned += fn(value)
+            available += weight
+    if available == 0:
+        return None, 0
+    return round(earned / available * 100, 1), round(available, 1)
+
+# -----------------------------
+# Header
+# -----------------------------
+st.title("📊 PSX Stock Analyzer")
+st.caption("Version 2 · Manual financial data entry · Educational research tool")
+st.info(
+    "Enter verified figures from company reports. This app does not fetch live PSX prices or financial statements. "
+    "DCF outputs are estimates, not exact values or guaranteed targets."
+)
 
 with st.sidebar:
     st.header("Company")
     ticker = st.text_input("PSX ticker", value="FFC").strip().upper()
     company = st.text_input("Company name", value="Fauji Fertilizer Company")
+    business_type = st.selectbox(
+        "Business type",
+        ["Non-financial company", "Bank / financial institution", "REIT / property trust", "Other / unsure"],
+        help="The FCFF DCF below is designed for non-financial operating companies. Banks and REITs need different valuation methods."
+    )
     st.divider()
-    st.subheader("Valuation assumptions")
-    years = st.selectbox("Forecast period", [5], index=0)
-    discount_rate = st.number_input("Required return / discount rate (%)",  min_value=5.0, max_value=30.0, value=15.0, step=0.5) / 100
-    terminal_growth = st.number_input("Long-term FCF growth (%)", min_value=0.0, max_value=8.0, value=5.0, step=0.5) / 100
+    st.subheader("DCF assumptions — non-financial companies")
+    forecast_years = st.selectbox("Forecast period", [5, 7, 10], index=0)
+    wacc = st.number_input("WACC / required return (%)", min_value=5.0, max_value=30.0, value=15.0, step=0.5) / 100
+    terminal_growth = st.number_input("Long-term growth (%)", min_value=0.0, max_value=6.0, value=3.0, step=0.5) / 100
     margin_safety = st.slider("Margin of safety (%)", min_value=10, max_value=50, value=25, step=5) / 100
-    fcf_growth = st.number_input("Expected annual FCF growth (%)", min_value=-20.0, max_value=40.0, value=8.0, step=1.0) / 100
+    st.caption("WACC should reflect the company's risk and financing mix. Long-term growth should normally be conservative and below WACC.")
 
-st.header("1. Enter financial information")
-st.caption("Use figures from the same reporting period and currency. Enter capex as a positive number.")
-
-c1, c2, c3 = st.columns(3)
-with c1:
+st.header("1. Company and market information")
+a, b, c = st.columns(3)
+with a:
     price = st.number_input("Current share price (Rs.)", min_value=0.0, value=450.0, step=1.0)
     eps = st.number_input("TTM EPS (Rs.)", value=50.0, step=0.5)
     dividend_per_share = st.number_input("Annual dividend per share (Rs.)", min_value=0.0, value=20.0, step=0.5)
-with c2:
+with b:
     revenue = st.number_input("Latest annual revenue (Rs. million)", min_value=0.0, value=150000.0, step=1000.0)
     previous_revenue = st.number_input("Previous annual revenue (Rs. million)", min_value=0.0, value=140000.0, step=1000.0)
     net_income = st.number_input("Latest annual net income (Rs. million)", value=18000.0, step=500.0)
-with c3:
+with c:
     total_equity = st.number_input("Total shareholders' equity (Rs. million)", min_value=0.0, value=75000.0, step=1000.0)
     total_assets = st.number_input("Total assets (Rs. million)", min_value=0.0, value=150000.0, step=1000.0)
     total_debt = st.number_input("Total debt (Rs. million)", min_value=0.0, value=20000.0, step=1000.0)
 
-st.subheader("Cash flow and liquidity")
-c4, c5, c6 = st.columns(3)
-with c4:
-    operating_cash_flow = st.number_input("Operating cash flow (Rs. million)", value=25000.0, step=500.0)
-with c5:
-    capex = st.number_input("Capital expenditure / capex (Rs. million)", min_value=0.0, value=8000.0, step=500.0)
-with c6:
-    shares_m = st.number_input("Shares outstanding (million)", min_value=0.001, value=1400.0, step=10.0)
-
-c7, c8 = st.columns(2)
-with c7:
+st.subheader("2. Liquidity and share count")
+d, e, f = st.columns(3)
+with d:
     current_assets = st.number_input("Current assets (Rs. million)", min_value=0.0, value=65000.0, step=1000.0)
-with c8:
+with e:
     current_liabilities = st.number_input("Current liabilities (Rs. million)", min_value=0.0, value=40000.0, step=1000.0)
+with f:
+    shares_m = st.number_input("Diluted shares outstanding (million)", min_value=0.001, value=1400.0, step=10.0)
 
-st.caption("The sample values are placeholders to demonstrate the app. Replace them with verified company figures.")
-run = st.button("Analyze stock", type="primary", use_container_width=True)
+st.subheader("3. Cash flow history — non-financial companies")
+st.write(
+    "Enter annual FCFF for the last three financial years, in Rs. million. "
+    "Use the same FCFF definition for all years. If you do not have reliable FCFF figures, leave them at zero and the DCF will be unavailable."
+)
+g1, g2, g3 = st.columns(3)
+with g1:
+    fcff_y1 = st.number_input("FCFF — latest year (Rs. million)", value=17000.0, step=500.0)
+with g2:
+    fcff_y2 = st.number_input("FCFF — previous year (Rs. million)", value=15000.0, step=500.0)
+with g3:
+    fcff_y3 = st.number_input("FCFF — year before that (Rs. million)", value=13000.0, step=500.0)
 
-if run:
+st.subheader("4. Balance-sheet adjustments for DCF")
+h1, h2 = st.columns(2)
+with h1:
+    cash_and_equivalents = st.number_input("Cash and cash equivalents (Rs. million)", min_value=0.0, value=5000.0, step=500.0)
+with h2:
+    debt_for_dcf = st.number_input("Interest-bearing debt (Rs. million)", min_value=0.0, value=20000.0, step=500.0)
+
+st.caption("Sample values are placeholders only. Replace every figure with verified data before analyzing a real company.")
+analyze = st.button("Analyze stock", type="primary", use_container_width=True)
+
+if analyze:
     errors = []
     if not ticker:
         errors.append("Enter a PSX ticker.")
     if price <= 0:
-        errors.append("Share price must be greater than zero.")
+        errors.append("Current share price must be greater than zero.")
     if shares_m <= 0:
-        errors.append("Shares outstanding must be greater than zero.")
-    if discount_rate <= terminal_growth:
-        errors.append("Discount rate must be higher than terminal growth.")
-    if eps <= 0:
-        errors.append("EPS is zero or negative. P/E and some profitability interpretations will be unavailable.")
-
+        errors.append("Diluted shares outstanding must be greater than zero.")
+    if business_type == "Non-financial company" and wacc <= terminal_growth:
+        errors.append("WACC must be greater than long-term growth.")
     if errors:
-        for e in errors:
-            st.error(e)
+        for err in errors:
+            st.error(err)
         st.stop()
 
+    # Fundamental metrics
     pe = safe_div(price, eps) if eps > 0 else None
     revenue_growth = safe_div(revenue - previous_revenue, previous_revenue) if previous_revenue > 0 else None
     net_margin = safe_div(net_income, revenue) if revenue > 0 else None
@@ -92,187 +163,242 @@ if run:
     roa = safe_div(net_income, total_assets) if total_assets > 0 else None
     debt_equity = safe_div(total_debt, total_equity) if total_equity > 0 else None
     current_ratio = safe_div(current_assets, current_liabilities) if current_liabilities > 0 else None
-    fcf = operating_cash_flow - capex
-    fcf_per_share = safe_div(fcf, shares_m)
     dividend_yield = safe_div(dividend_per_share, price)
 
-    # Five-year DCF of free cash flow per share. This is a simplified model,
-    # not a substitute for a full company-specific valuation.
-    intrinsic_value = None
-    dcf_note = ""
-    if fcf_per_share is not None and fcf_per_share > 0:
-        projected = 0.0
-        for year in range(1, years + 1):
-            projected_fcf = fcf_per_share * ((1 + fcf_growth) ** year)
-            projected += projected_fcf / ((1 + discount_rate) ** year)
-        terminal_fcf = fcf_per_share * ((1 + fcf_growth) ** years) * (1 + terminal_growth)
-        terminal_value = terminal_fcf / (discount_rate - terminal_growth)
-        discounted_terminal = terminal_value / ((1 + discount_rate) ** years)
-        intrinsic_value = projected + discounted_terminal
-        dcf_note = "Simplified five-year per-share FCF DCF."
-    else:
-        dcf_note = "DCF unavailable because free cash flow per share is zero or negative."
+    # Normalize three years of FCFF using a simple average.
+    historical_fcff = [fcff_y1, fcff_y2, fcff_y3]
+    normalized_fcff = sum(historical_fcff) / len(historical_fcff)
+    positive_years = sum(1 for x in historical_fcff if x > 0)
+    fcff_consistency = positive_years / 3
 
-    strong_buy = intrinsic_value * (1 - margin_safety) if intrinsic_value else None
-    accumulate_low = intrinsic_value * (1 - margin_safety) if intrinsic_value else None
-    accumulate_high = intrinsic_value * 0.85 if intrinsic_value else None
-    hold_low = intrinsic_value * 0.85 if intrinsic_value else None
-    hold_high = intrinsic_value * 1.15 if intrinsic_value else None
-    avoid_above = intrinsic_value * 1.15 if intrinsic_value else None
-    sell_consider = intrinsic_value * 1.30 if intrinsic_value else None
+    # Three scenario valuations, with transparent growth assumptions.
+    dcf_values = None
+    dcf_error = None
+    scenario_growth = {
+        "Conservative": max(-0.05, min(0.02, (fcff_y1 / fcff_y3 - 1) / 2 if fcff_y3 > 0 else -0.02)),
+        "Base": max(-0.02, min(0.10, (fcff_y1 / fcff_y3) ** 0.5 - 1 if fcff_y1 > 0 and fcff_y3 > 0 else 0.02)),
+        "Optimistic": max(0.00, min(0.15, (fcff_y1 / fcff_y3) ** 0.5 - 1 + 0.03 if fcff_y1 > 0 and fcff_y3 > 0 else 0.05)),
+    }
+    # Conservative case uses a higher discount rate and lower growth.
+    if business_type == "Non-financial company":
+        vals = {}
+        for label, growth in scenario_growth.items():
+            scenario_wacc = wacc + (0.02 if label == "Conservative" else 0 if label == "Base" else -0.01)
+            scenario_wacc = max(0.05, scenario_wacc)
+            scenario_terminal = min(terminal_growth, 0.02) if label == "Conservative" else terminal_growth
+            if label == "Optimistic":
+                scenario_terminal = min(terminal_growth + 0.01, 0.06)
+            value, err = dcf_fcff(
+                normalized_fcff, growth, scenario_wacc, scenario_terminal,
+                forecast_years, cash_and_equivalents, debt_for_dcf, shares_m
+            )
+            vals[label] = value
+            if err:
+                dcf_error = err
+        if all(v is not None for v in vals.values()):
+            dcf_values = vals
 
-    # Transparent starter score. These are provisional rules, not universal sector benchmarks.
-    score_parts = []
-    if roe is not None:
-        score_parts.append(20 if roe >= 0.15 else 12 if roe >= 0.10 else 5 if roe > 0 else 0)
-    if net_margin is not None:
-        score_parts.append(15 if net_margin >= 0.15 else 10 if net_margin >= 0.08 else 5 if net_margin > 0 else 0)
-    if revenue_growth is not None:
-        score_parts.append(15 if revenue_growth >= 0.10 else 10 if revenue_growth >= 0.03 else 5 if revenue_growth >= 0 else 0)
-    score_parts.append(20 if fcf > 0 else 0)
-    if debt_equity is not None:
-        score_parts.append(15 if debt_equity <= 0.5 else 10 if debt_equity <= 1 else 5 if debt_equity <= 2 else 0)
-    if current_ratio is not None:
-        score_parts.append(15 if current_ratio >= 1.5 else 10 if current_ratio >= 1 else 5 if current_ratio >= 0.75 else 0)
-    score = round(sum(score_parts) / (sum([20,15,15,20,15,15]) / 100), 1) if score_parts else 0
-    score = min(100, score)
+    # Score: available metrics only; FCF check only applies to operating companies.
+    score_metrics = {
+        "roe": roe,
+        "net_margin": net_margin,
+        "revenue_growth": revenue_growth,
+        "fcf_positive": normalized_fcff > 0 if business_type == "Non-financial company" else None,
+        "debt_equity": debt_equity,
+        "current_ratio": current_ratio,
+    }
+    score, score_coverage = calculate_score(score_metrics)
 
-    # Fundamental warning flag: used as a prompt to review, not an automatic sell signal.
-    fundamental_warning = (
-        (fcf <= 0 and (net_income <= 0 or (roe is not None and roe < 0.05)))
-        or (net_income <= 0)
-        or (roe is not None and roe < 0)
-    )
+    # A limited warning prompt, not an automatic sell instruction.
+    fundamental_flags = []
+    if net_income <= 0:
+        fundamental_flags.append("Latest annual net income is zero or negative.")
+    if roe is not None and roe < 0:
+        fundamental_flags.append("ROE is negative.")
+    if business_type == "Non-financial company" and positive_years == 0:
+        fundamental_flags.append("FCFF was negative in all three entered years.")
+    if revenue_growth is not None and revenue_growth < -0.10:
+        fundamental_flags.append("Revenue declined by more than 10% year over year.")
+    fundamental_warning = bool(fundamental_flags)
 
-    if intrinsic_value is None:
-        action = "INSUFFICIENT VALUATION DATA"
-        action_color = "orange"
-        action_reason = "Positive free cash flow is required for this starter DCF. Review cash flows or use another valuation method."
-    elif fundamental_warning:
-        action = "REVIEW / POTENTIAL SELL"
-        action_color = "red"
-        action_reason = "A fundamental warning was triggered. Verify whether the business thesis has deteriorated before acting."
-    elif price <= strong_buy:
-        action = "STRONG BUY ZONE"
-        action_color = "green"
-        action_reason = "Price is at or below the selected margin-of-safety level and no major starter-rule warning was triggered."
-    elif price <= accumulate_high:
-        action = "ACCUMULATE ZONE"
-        action_color = "green"
-        action_reason = "Price is below the estimated value with a meaningful valuation discount."
-    elif price <= hold_high:
-        action = "HOLD / FAIR VALUE ZONE"
-        action_color = "blue"
-        action_reason = "Price is around the estimated fair-value range. Avoid assuming it is automatically a buy."
-    elif price < sell_consider:
-        action = "AVOID NEW BUYING"
-        action_color = "orange"
-        action_reason = "Price is above the estimated fair-value range. Reassess if earnings or cash flows improve."
-    else:
-        action = "CONSIDER SELLING — OVERVALUED"
-        action_color = "red"
-        action_reason = "Price is materially above estimated value. Compare with your original thesis, tax and transaction costs."
+    # Price zones are based on the base-case value; strong-buy reference uses conservative value.
+    zones = None
+    action = "VALUATION NOT AVAILABLE"
+    action_reason = "A suitable valuation could not be calculated from the supplied figures."
+    if dcf_values:
+        conservative_value = dcf_values["Conservative"]
+        base_value = dcf_values["Base"]
+        optimistic_value = dcf_values["Optimistic"]
+        strong_buy_max = conservative_value * (1 - margin_safety)
+        accumulate_max = base_value * (1 - margin_safety)
+        hold_max = base_value * 1.15
+        avoid_max = base_value * 1.30
+        zones = {
+            "Strong Buy": (None, strong_buy_max),
+            "Accumulate": (strong_buy_max, accumulate_max),
+            "Hold / Fair Value": (accumulate_max, hold_max),
+            "Avoid New Buying": (hold_max, avoid_max),
+            "Consider Selling — valuation": (avoid_max, None),
+        }
+        if price <= strong_buy_max:
+            action = "STRONG BUY PRICE ZONE"
+            action_reason = "The market price is at or below the conservative value after the selected margin of safety. This is a valuation screen, not a complete buy decision."
+        elif price <= accumulate_max:
+            action = "ACCUMULATE PRICE ZONE"
+            action_reason = "The price is below the base-case value after the selected margin of safety."
+        elif price <= hold_max:
+            action = "HOLD / FAIR VALUE ZONE"
+            action_reason = "The price is within the model's broad fair-value range."
+        elif price <= avoid_max:
+            action = "AVOID NEW BUYING"
+            action_reason = "The price is above the model's fair-value range."
+        else:
+            action = "CONSIDER SELLING — OVERVALUATION FLAG"
+            action_reason = "The price is more than 30% above the base-case DCF estimate. Recheck assumptions and your investment thesis; this is not an automatic sell order."
 
     st.divider()
-    st.header(f"2. Analysis results — {ticker}")
+    st.header(f"5. Analysis results — {ticker}")
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("P/E ratio", f"{pe:.2f}x" if pe is not None else "N/A")
-    m2.metric("ROE", pct(roe))
-    m3.metric("Revenue growth", pct(revenue_growth))
-    m4.metric("Dividend yield", pct(dividend_yield))
+    m1.metric("P/E ratio", fmt_multiple(pe))
+    m2.metric("ROE", fmt_pct(roe))
+    m3.metric("Revenue growth", fmt_pct(revenue_growth))
+    m4.metric("Dividend yield", fmt_pct(dividend_yield))
 
     m5, m6, m7, m8 = st.columns(4)
-    m5.metric("Net profit margin", pct(net_margin))
-    m6.metric("Debt / equity", f"{debt_equity:.2f}x" if debt_equity is not None else "N/A")
-    m7.metric("Current ratio", f"{current_ratio:.2f}x" if current_ratio is not None else "N/A")
-    m8.metric("Free cash flow", f"Rs. {fcf:,.0f}m")
+    m5.metric("Net profit margin", fmt_pct(net_margin))
+    m6.metric("Debt / equity", fmt_multiple(debt_equity))
+    m7.metric("Current ratio", fmt_multiple(current_ratio))
+    m8.metric("ROA", fmt_pct(roa))
 
-    st.subheader("Fundamental score")
-    st.metric("Starter score (out of 100)", f"{score:.1f}/100")
-    st.caption("The score uses provisional, simple rules. It is not yet sector-adjusted and is not a probability of investment success.")
+    st.subheader("6. Fundamental score")
+    if score is None:
+        st.metric("Score", "N/A")
+        st.caption("Not enough usable metrics were entered to calculate a score.")
+    else:
+        st.metric("Available-metric score", f"{score:.1f}/100")
+        st.caption(f"Score coverage: {score_coverage:.0f}% of the possible metric weights. The score is a basic screening aid, not a probability of success and not sector-adjusted.")
 
-    st.subheader("3. Valuation and price zones")
-    if intrinsic_value is None:
-        st.warning(dcf_note)
+    st.subheader("7. Intrinsic value — scenario analysis")
+    if business_type != "Non-financial company":
+        st.warning(
+            "The FCFF DCF is intentionally disabled for this business type. Banks and financial institutions are usually assessed using methods such as residual-income or dividend-discount models. "
+            "REITs often need NAV, FFO/AFFO and distribution analysis. Do not use this ordinary-company DCF for them."
+        )
+    elif not dcf_values:
+        st.warning(
+            f"DCF unavailable: {dcf_error or 'The three-year average FCFF is not positive.'} "
+            "Check the historical FCFF inputs and balance-sheet figures. Do not force a valuation from negative or unreliable cash flows."
+        )
     else:
         v1, v2, v3 = st.columns(3)
-        v1.metric("Estimated intrinsic value", money(intrinsic_value))
-        v2.metric("Current price", money(price))
-        v2.metric("Upside / downside to value", pct((intrinsic_value - price) / price if price else None))
-        v3.metric("Selected margin of safety", f"{margin_safety*100:.0f}%")
-        zones = [
-            ("Strong buy reference", strong_buy, accumulate_high),
-            ("Accumulate zone", accumulate_low, accumulate_high),
-            ("Hold / fair-value zone", hold_low, hold_high),
-            ("Avoid new buying above", avoid_above, None),
-            ("Consider selling above", sell_consider, None),
-        ]
-        for label, low, high in zones:
-            if high is None:
-                st.write(f"**{label}:** {money(low)}")
-            else:
-                st.write(f"**{label}:** {money(low)} – {money(high)}")
-        st.caption(dcf_note + " Price zones are rule-based illustrations from the DCF estimate, not guaranteed support/resistance levels.")
+        v1.metric("Conservative value / share", fmt_money(dcf_values["Conservative"]))
+        v2.metric("Base-case value / share", fmt_money(dcf_values["Base"]))
+        v3.metric("Optimistic value / share", fmt_money(dcf_values["Optimistic"]))
+        st.metric("Current market price", fmt_money(price))
+        st.metric("Upside / downside to base value", fmt_pct(safe_div(dcf_values["Base"] - price, price)))
+        st.write(f"**Normalized FCFF (3-year average):** Rs. {normalized_fcff:,.0f} million")
+        st.write(f"**FCFF-positive years:** {positive_years} out of 3")
+        st.write("**Growth assumptions used:**")
+        for label, growth in scenario_growth.items():
+            st.write(f"- {label}: {fmt_pct(growth)}")
+        st.caption(
+            "Method: projected FCFF is discounted at scenario WACC; terminal value is calculated using perpetual growth; "
+            "cash is added and interest-bearing debt is subtracted to move from enterprise value to equity value; "
+            "equity value is divided by diluted shares. The three-year average is a simple normalization, not a full forecast of the business."
+        )
 
-    st.subheader("4. Overall assessment")
-    if action_color == "green":
+        st.subheader("8. Price zones")
+        st.write(f"**Strong Buy reference:** Up to {fmt_money(zones['Strong Buy'][1])}")
+        st.write(f"**Accumulate:** {fmt_money(zones['Accumulate'][0])} to {fmt_money(zones['Accumulate'][1])}")
+        st.write(f"**Hold / Fair Value:** {fmt_money(zones['Hold / Fair Value'][0])} to {fmt_money(zones['Hold / Fair Value'][1])}")
+        st.write(f"**Avoid New Buying:** Above {fmt_money(zones['Avoid New Buying'][0])} up to {fmt_money(zones['Avoid New Buying'][1])}")
+        st.write(f"**Consider Selling — valuation flag:** Above {fmt_money(zones['Consider Selling — valuation'][0])}")
+        st.caption("These are model-based reference zones, not technical support/resistance levels. The strong-buy reference uses the conservative case; other upper limits use the base case.")
+
+    st.subheader("9. Overall assessment")
+    if action == "STRONG BUY PRICE ZONE" or action == "ACCUMULATE PRICE ZONE":
         st.success(f"**{action}** — {action_reason}")
-    elif action_color == "blue":
+    elif action == "HOLD / FAIR VALUE ZONE":
         st.info(f"**{action}** — {action_reason}")
-    elif action_color == "orange":
+    elif action == "AVOID NEW BUYING":
         st.warning(f"**{action}** — {action_reason}")
-    else:
+    elif action.startswith("CONSIDER SELLING"):
         st.error(f"**{action}** — {action_reason}")
+    else:
+        st.warning(action_reason)
 
-    st.write("**Fundamental review flag:**", "Triggered — investigate business deterioration." if fundamental_warning else "Not triggered by the limited starter rules.")
-    st.caption("A valuation-based sell flag and a fundamental deterioration flag are separate checks. This MVP does not yet assess competitive advantage, management quality, accounting quality, sector cycles or qualitative risks.")
+    st.write("**Fundamental deterioration review:**")
+    if fundamental_warning:
+        st.error("Warning flags raised — investigate before making any decision.")
+        for flag in fundamental_flags:
+            st.write(f"- {flag}")
+    else:
+        st.success("No warning was triggered by this limited set of rules.")
+    st.caption(
+        "Valuation-based overpricing and fundamental deterioration are separate checks. "
+        "A stock can be overvalued while its business remains healthy, or undervalued while its business is deteriorating. "
+        "This app does not yet assess management quality, competitive advantage, accounting quality, sector cycles or governance."
+    )
 
-    st.subheader("5. AI explanation (optional)")
-    st.write("Add your Groq API key to request a plain-English explanation of the figures. The deterministic calculations and price zones above do not depend on AI.")
-    api_key = st.text_input("Groq API key", type="password", help="Get a key from the Groq Console. Do not share it with anyone.")
+    st.subheader("10. Optional AI explanation")
+    st.write("Groq is optional. AI may explain the entered figures, but it must not create or change valuation figures.")
+    api_key = st.text_input("Groq API key (optional)", type="password")
     model = st.text_input("Groq model ID", value="llama-3.3-70b-versatile")
     if st.button("Generate AI explanation"):
         if not api_key:
-            st.error("Enter your Groq API key first.")
+            st.error("Enter a Groq API key first.")
         else:
-            facts = {
-                "ticker": ticker, "company": company, "current_price": price, "eps": eps,
-                "pe": pe, "roe": roe, "roa": roa, "revenue_growth": revenue_growth,
-                "net_margin": net_margin, "debt_equity": debt_equity, "current_ratio": current_ratio,
-                "operating_cash_flow_m": operating_cash_flow, "capex_m": capex, "fcf_m": fcf,
-                "fcf_per_share": fcf_per_share, "dividend_yield": dividend_yield,
-                "intrinsic_value_per_share": intrinsic_value, "margin_of_safety": margin_safety,
-                "recommendation_from_rules": action, "price_zones": {
-                    "strong_buy_reference": strong_buy, "accumulate": [accumulate_low, accumulate_high],
-                    "hold": [hold_low, hold_high], "avoid_new_buying_above": avoid_above,
-                    "consider_selling_above": sell_consider
-                },
-                "fundamental_warning": fundamental_warning, "starter_score": score
-            }
-            prompt = f"""
-You are an educational equity research assistant. Explain the following user-entered PSX stock data in plain, cautious English.
-Use ONLY the supplied facts. Do not invent missing data, benchmarks, news, forecasts, or prices.
-Do not change the rule-based recommendation or calculate a different target price.
-Clearly distinguish facts, assumptions, and limitations. Mention that the data is manually entered and may be inaccurate.
-Explain the key strengths, weaknesses, valuation, risks, and what additional information an investor should verify.
-Do not claim to be a financial adviser and do not present the output as personalized financial advice.
-Data:
-{facts}
-"""
             try:
+                from groq import Groq
+                facts = {
+                    "ticker": ticker,
+                    "company": company,
+                    "business_type": business_type,
+                    "current_price": price,
+                    "EPS": eps,
+                    "P_E": pe,
+                    "ROE": roe,
+                    "ROA": roa,
+                    "revenue_growth": revenue_growth,
+                    "net_margin": net_margin,
+                    "debt_equity": debt_equity,
+                    "current_ratio": current_ratio,
+                    "dividend_yield": dividend_yield,
+                    "three_year_FCFF_million": historical_fcff,
+                    "normalized_FCFF_million": normalized_fcff,
+                    "scenario_growth_assumptions": scenario_growth,
+                    "DCF_values_per_share": dcf_values,
+                    "rule_based_assessment": action,
+                    "fundamental_warning_flags": fundamental_flags,
+                    "score": score,
+                }
+                prompt = (
+                    "Explain these manually entered PSX company figures in plain, cautious English. "
+                    "Use only the supplied facts. Do not invent data, benchmarks, forecasts, or prices. "
+                    "Do not calculate a new intrinsic value or change the rule-based assessment. "
+                    "Clearly separate entered facts from assumptions and limitations. "
+                    "Mention what an investor should verify in the annual reports. Data:\n"
+                    + json.dumps(facts, default=str)
+                )
                 client = Groq(api_key=api_key)
                 response = client.chat.completions.create(
                     model=model,
                     messages=[
                         {"role": "system", "content": "Be precise, skeptical, concise, and transparent about uncertainty."},
-                        {"role": "user", "content": prompt}
+                        {"role": "user", "content": prompt},
                     ],
                     temperature=0.2,
-                    max_tokens=1200
+                    max_tokens=1200,
                 )
                 st.markdown(response.choices[0].message.content)
-            except Exception as e:
-                st.error(f"Groq request failed: {e}")
+            except ImportError:
+                st.error("Groq package is not installed. Install the packages from requirements.txt.")
+            except Exception as exc:
+                st.error(f"Groq request failed: {exc}")
 
 st.divider()
-st.caption("PSX Stock Analyzer MVP · Not investment advice · Verify all inputs against audited reports and reliable market sources.")
+st.caption(
+    "PSX Stock Analyzer V2 · Educational research tool, not investment advice. "
+    "Verify all figures against audited reports and reliable market sources. "
+    "The model is not sector-adjusted and should not be treated as a professional equity valuation."
+)
