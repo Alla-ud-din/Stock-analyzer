@@ -2,29 +2,24 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-
-try:
-    from groq import Groq
-except ImportError:
-    Groq = None
-
+from statistics import median
 
 # =========================================================
-# PAGE CONFIGURATION
+# PSX STOCK ANALYZER - IMPROVED VERSION
 # =========================================================
 
 st.set_page_config(
-    page_title="PSX Stock Analyzer V3",
+    page_title="PSX Stock Analyzer",
     page_icon="📊",
     layout="wide"
 )
 
-st.title("PSX Stock Analyzer V3")
-st.caption("Fundamental analysis, DCF valuation and investment risk assessment.")
+st.title("PSX Stock Analyzer")
+st.caption("Multi-year financial analysis, scenario DCF and valuation checks.")
 
-st.info(
-    "This is a research tool, not an automatic trading system. "
-    "Its conclusions depend on the quality of the data and assumptions entered."
+st.warning(
+    "Research tool, not a guaranteed investment predictor. "
+    "Results depend on the quality of the data and assumptions entered."
 )
 
 
@@ -32,8 +27,8 @@ st.info(
 # HELPER FUNCTIONS
 # =========================================================
 
-def divide(a, b):
-    if b is None or b == 0:
+def div(a, b):
+    if a is None or b is None or b == 0:
         return None
     return a / b
 
@@ -41,16 +36,16 @@ def divide(a, b):
 def pct_change(current, previous):
     if previous is None or previous == 0:
         return None
-    return (current / abs(previous) - 1) * 100
+    return (current / previous - 1) * 100
 
 
-def money(value):
+def fmt(value, decimals=2):
     if value is None or not np.isfinite(value):
         return "N/A"
-    return f"PKR {value:,.2f}"
+    return f"{value:,.{decimals}f}"
 
 
-def percentage(value):
+def fmt_pct(value):
     if value is None or not np.isfinite(value):
         return "N/A"
     return f"{value:.2f}%"
@@ -58,37 +53,40 @@ def percentage(value):
 
 def calculate_fcff(ebit, tax_rate, depreciation, capex, change_nwc):
     """
-    FCFF = EBIT * (1 - tax rate)
-           + Depreciation
-           - Capital expenditure
-           - Increase in net working capital
+    FCFF = EBIT(1 - tax rate) + D&A - CapEx - change in NWC
 
-    All financial figures must use the same currency unit.
+    All inputs must use the same currency unit.
     """
+    if ebit is None:
+        return None
 
-    tax_rate = max(0, min(tax_rate, 100)) / 100
+    tax = max(0, min(tax_rate, 100)) / 100
 
-    nopat = ebit * (1 - tax_rate)
-
-    return nopat + depreciation - capex - change_nwc
+    return (
+        ebit * (1 - tax)
+        + depreciation
+        - capex
+        - change_nwc
+    )
 
 
 def calculate_dcf(
     starting_fcff,
-    shares,
-    cash,
-    debt,
     growth,
     wacc,
     terminal_growth,
+    cash,
+    debt,
+    shares,
     years=5
 ):
     """
-    Enterprise DCF using FCFF.
-    Returns equity value per share.
+    FCFF DCF.
+    Enterprise value = PV of forecast FCFF + PV of terminal value.
+    Equity value = enterprise value + cash - debt.
     """
 
-    if starting_fcff <= 0:
+    if starting_fcff is None or starting_fcff <= 0:
         return None
 
     if shares <= 0:
@@ -97,610 +95,339 @@ def calculate_dcf(
     if wacc <= terminal_growth:
         return None
 
-    if wacc <= 0:
+    if wacc <= -100 or growth <= -100:
         return None
 
-    projected_fcff = []
-    pv_fcff = 0
+    g = growth / 100
+    discount = wacc / 100
+    terminal = terminal_growth / 100
+
+    pv_forecast = 0
+    projected = []
 
     for year in range(1, years + 1):
+        fcff = starting_fcff * ((1 + g) ** year)
+        pv = fcff / ((1 + discount) ** year)
 
-        future_fcff = starting_fcff * (
-            (1 + growth / 100) ** year
-        )
+        projected.append(fcff)
+        pv_forecast += pv
 
-        discount_factor = (1 + wacc / 100) ** year
-
-        pv_fcff += future_fcff / discount_factor
-
-        projected_fcff.append(future_fcff)
+    final_fcff = projected[-1]
 
     terminal_value = (
-        projected_fcff[-1] * (1 + terminal_growth / 100)
-    ) / ((wacc - terminal_growth) / 100)
-
-    pv_terminal = terminal_value / (
-        (1 + wacc / 100) ** years
+        final_fcff * (1 + terminal)
+        / (discount - terminal)
     )
 
-    enterprise_value = pv_fcff + pv_terminal
+    pv_terminal = terminal_value / ((1 + discount) ** years)
 
+    enterprise_value = pv_forecast + pv_terminal
     equity_value = enterprise_value + cash - debt
+    value_per_share = equity_value / shares
+
+    if not np.isfinite(value_per_share):
+        return None
 
     return {
         "enterprise_value": enterprise_value,
         "equity_value": equity_value,
-        "per_share": equity_value / shares
+        "value_per_share": value_per_share,
+        "pv_forecast": pv_forecast,
+        "pv_terminal": pv_terminal,
+        "terminal_share": (
+            pv_terminal / enterprise_value * 100
+            if enterprise_value > 0 else None
+        )
     }
 
 
-def get_relative_valuation(eps, historical_pe, sector_pe, peer_pe):
-    """
-    Relative valuation based on available P/E benchmarks.
-    Uses the median of available positive multiples.
-    """
-
-    multiples = [
-        x for x in [historical_pe, sector_pe, peer_pe]
-        if x is not None and x > 0
-    ]
-
-    if eps is None or eps <= 0 or not multiples:
-        return None, multiples
-
-    benchmark_pe = float(np.median(multiples))
-
-    return eps * benchmark_pe, multiples
-
-
-def calculate_price_zones(fair_value, mos):
-    if fair_value is None or fair_value <= 0:
+def build_price_zones(intrinsic_value, mos):
+    if intrinsic_value is None or intrinsic_value <= 0:
         return None
 
     return {
-        "strong_buy": fair_value * (1 - mos / 100),
-        "accumulate": fair_value * 0.90,
-        "hold": fair_value,
-        "avoid": fair_value * 1.15,
-        "review_sell": fair_value * 1.30
+        "Strong Buy": intrinsic_value * (1 - mos / 100),
+        "Accumulate": intrinsic_value * 0.90,
+        "Fair Value": intrinsic_value,
+        "Avoid New Buying": intrinsic_value * 1.15,
+        "Consider Selling": intrinsic_value * 1.30
     }
 
 
-def price_assessment(price, zones):
+def get_price_assessment(price, zones):
     if zones is None:
-        return "Valuation unavailable"
+        return "Not available"
 
-    if price <= zones["strong_buy"]:
-        return "Strong Buy Zone"
+    if price <= zones["Strong Buy"]:
+        return "Strong Buy valuation zone"
 
-    if price <= zones["accumulate"]:
-        return "Accumulate Zone"
+    if price <= zones["Accumulate"]:
+        return "Accumulate valuation zone"
 
-    if price <= zones["hold"]:
-        return "Fair Value / Hold"
+    if price <= zones["Fair Value"]:
+        return "Fair value zone"
 
-    if price <= zones["avoid"]:
-        return "Avoid New Buying"
+    if price <= zones["Avoid New Buying"]:
+        return "Avoid new buying"
 
-    if price <= zones["review_sell"]:
-        return "Overvalued - Review Position"
+    if price <= zones["Consider Selling"]:
+        return "Overvalued - review position"
 
-    return "Significantly Overvalued - Review Selling"
-
-
-# =========================================================
-# FUNDAMENTAL RATIOS
-# =========================================================
-
-def calculate_ratios(data, fcff_average):
-
-    average_equity = (
-        data["equity"] + data["previous_equity"]
-    ) / 2
-
-    average_assets = (
-        data["assets"] + data["previous_assets"]
-    ) / 2
-
-    eps = divide(data["net_income"], data["shares"])
-
-    pe = divide(data["price"], eps)
-
-    roe = divide(data["net_income"], average_equity)
-
-    roa = divide(data["net_income"], average_assets)
-
-    net_margin = divide(data["net_income"], data["revenue"])
-
-    revenue_growth = pct_change(
-        data["revenue"], data["previous_revenue"]
-    )
-
-    profit_growth = pct_change(
-        data["net_income"], data["previous_net_income"]
-    )
-
-    current_ratio = divide(
-        data["current_assets"], data["current_liabilities"]
-    )
-
-    debt_equity = divide(data["debt"], data["equity"])
-
-    interest_coverage = divide(
-        data["ebit"], data["interest_expense"]
-    )
-
-    dividend_yield = divide(
-        data["dividend"], data["price"]
-    )
-
-    growth = data["earnings_growth"]
-
-    peg = divide(pe, growth) if growth and growth > 0 else None
-
-    dividend_yield_pct = (
-        dividend_yield * 100 if dividend_yield is not None else None
-    )
-
-    pegy_denominator = (
-        growth + dividend_yield_pct
-        if growth is not None and growth > 0
-        and dividend_yield_pct is not None
-        else None
-    )
-
-    pegy = divide(pe, pegy_denominator)
-
-    return {
-        "EPS": eps,
-        "PE": pe,
-        "ROE": roe,
-        "ROA": roa,
-        "Net Margin": net_margin,
-        "Revenue Growth": revenue_growth,
-        "Profit Growth": profit_growth,
-        "Current Ratio": current_ratio,
-        "Debt to Equity": debt_equity,
-        "Interest Coverage": interest_coverage,
-        "Dividend Yield": dividend_yield,
-        "PEG": peg,
-        "PEGY": pegy,
-        "Average FCFF": fcff_average
-    }
+    return "Significantly overvalued - consider selling"
 
 
-# =========================================================
-# WEIGHTED FUNDAMENTAL SCORE
-# =========================================================
+def weighted_score(items):
+    """
+    Each item:
+    name, value, weight, pass_condition, warning_condition
 
-def fundamental_score(ratios):
+    Missing metrics are excluded from the denominator.
+    """
+    total_weight = 0
+    earned_weight = 0
+    detail = []
 
-    checks = [
-        ("ROE", ratios["ROE"], 15, lambda x: x >= 0.15),
-        ("ROA", ratios["ROA"], 10, lambda x: x >= 0.05),
-        ("Net Margin", ratios["Net Margin"], 10, lambda x: x >= 0.10),
-        ("Revenue Growth", ratios["Revenue Growth"], 10, lambda x: x > 0),
-        ("Profit Growth", ratios["Profit Growth"], 10, lambda x: x > 0),
-        ("Positive FCFF", ratios["Average FCFF"], 15, lambda x: x > 0),
-        ("Debt to Equity", ratios["Debt to Equity"], 10, lambda x: x <= 1),
-        ("Current Ratio", ratios["Current Ratio"], 10, lambda x: x >= 1.5),
-        ("Interest Coverage", ratios["Interest Coverage"], 10, lambda x: x >= 3)
-    ]
+    for item in items:
+        name, value, weight, condition, explanation = item
 
-    earned = 0
-    available_weight = 0
-    rows = []
-
-    for name, value, weight, test in checks:
-
-        if value is None:
-            rows.append({
-                "Check": name,
+        if value is None or not np.isfinite(value):
+            detail.append({
+                "Metric": name,
+                "Result": "Not available",
                 "Weight": weight,
-                "Result": "Missing data",
-                "Points": "Not scored"
+                "Reason": "Missing data"
             })
             continue
 
-        available_weight += weight
-
-        passed = test(value)
+        total_weight += weight
+        passed = condition(value)
 
         if passed:
-            earned += weight
+            earned_weight += weight
 
-        rows.append({
-            "Check": name,
-            "Weight": weight,
+        detail.append({
+            "Metric": name,
             "Result": "Pass" if passed else "Needs attention",
-            "Points": weight if passed else 0
+            "Weight": weight,
+            "Reason": explanation
         })
 
-    score = (
-        earned / available_weight * 100
-        if available_weight > 0 else None
-    )
+    if total_weight == 0:
+        return None, detail
 
-    coverage = available_weight
-
-    return score, coverage, rows
+    return earned_weight / total_weight * 100, detail
 
 
 # =========================================================
-# QUALITATIVE BUSINESS AND THESIS CHECKS
+# INPUTS
 # =========================================================
 
-def assess_business_thesis(answers):
-
-    strengths = []
-    deterioration = []
-    critical_issues = []
-
-    strength_questions = {
-        "Competitive advantage": answers["moat"],
-        "Pricing power": answers["pricing"],
-        "Strong customer demand": answers["demand"],
-        "Consistent market position": answers["market_position"]
-    }
-
-    for label, answer in strength_questions.items():
-
-        if answer == "Yes":
-            strengths.append(label)
-
-    deterioration_questions = {
-        "Declining market share": answers["market_share_decline"],
-        "Falling profit margins": answers["margin_decline"],
-        "Repeated revenue decline": answers["revenue_decline"],
-        "Increasing debt pressure": answers["debt_pressure"],
-        "Weak cash-flow trend": answers["cashflow_decline"]
-    }
-
-    for label, answer in deterioration_questions.items():
-
-        if answer == "Yes":
-            deterioration.append(label)
-
-    if answers["governance"] == "Yes":
-        critical_issues.append("Serious governance concerns")
-
-    if answers["regulatory"] == "Yes":
-        critical_issues.append("Serious regulatory or legal concerns")
-
-    return strengths, deterioration, critical_issues
-
-
-# =========================================================
-# INPUT FORM
-# =========================================================
-
-st.header("1. Company Information")
+st.header("1. Company information")
 
 with st.form("analysis_form"):
 
-    col1, col2, col3 = st.columns(3)
+    c1, c2, c3 = st.columns(3)
 
-    with col1:
-        company = st.text_input("Company Name", "FFC")
-        ticker = st.text_input("PSX Ticker", "FFC")
-
+    with c1:
+        company = st.text_input("Company name", "FFC")
+        ticker = st.text_input("PSX ticker", "FFC")
         sector = st.selectbox(
-            "Business Type",
+            "Company type",
             [
-                "Non-Financial Company",
-                "Bank / Financial Institution",
+                "Non-financial company",
+                "Bank / Financial institution",
                 "REIT"
             ]
         )
 
-    with col2:
+    with c2:
         price = st.number_input(
-            "Current Share Price (PKR)",
-            min_value=0.01,
-            value=500.0
+            "Current share price (PKR)",
+            min_value=0.0,
+            value=400.0
         )
-
         shares = st.number_input(
-            "Shares Outstanding (million)",
-            min_value=0.01,
-            value=100.0
+            "Weighted average shares (millions)",
+            min_value=0.0,
+            value=1000.0
         )
-
         dividend = st.number_input(
-            "Annual Dividend Per Share (PKR)",
+            "Annual dividend per share (PKR)",
             min_value=0.0,
             value=20.0
         )
 
-    with col3:
-        earnings_growth = st.number_input(
-            "Expected / Historical Earnings Growth (%)",
-            min_value=-100.0,
-            max_value=200.0,
-            value=10.0
-        )
-
-        historical_pe = st.number_input(
-            "Historical Median P/E",
+    with c3:
+        cash = st.number_input(
+            "Cash and cash equivalents (PKR million)",
             min_value=0.0,
-            value=0.0,
-            help="Enter 0 if unavailable."
+            value=10000.0
+        )
+        debt = st.number_input(
+            "Interest-bearing debt (PKR million)",
+            min_value=0.0,
+            value=5000.0
+        )
+        mos = st.slider(
+            "Margin of safety (%)",
+            10, 50, 25, 5
         )
 
+    st.divider()
+    st.subheader("Three years of financial information")
+
+    st.caption(
+        "Enter Year 1 as the oldest year and Year 3 as the latest year. "
+        "Use consistent PKR million units."
+    )
+
+    years = ["Year 1 - Oldest", "Year 2", "Year 3 - Latest"]
+    financials = {}
+
+    for i, year in enumerate(years):
+        st.markdown(f"**{year}**")
+        a, b, c = st.columns(3)
+
+        with a:
+            revenue = st.number_input(
+                f"Revenue {i+1}",
+                value=float([100000, 110000, 120000][i]),
+                key=f"revenue_{i}"
+            )
+            ebit = st.number_input(
+                f"EBIT {i+1}",
+                value=float([18000, 20000, 22000][i]),
+                key=f"ebit_{i}"
+            )
+            net_income = st.number_input(
+                f"Net income {i+1}",
+                value=float([12000, 14000, 16000][i]),
+                key=f"net_income_{i}"
+            )
+
+        with b:
+            depreciation = st.number_input(
+                f"Depreciation and amortization {i+1}",
+                min_value=0.0,
+                value=float([3000, 3200, 3500][i]),
+                key=f"depreciation_{i}"
+            )
+            capex = st.number_input(
+                f"Capital expenditure {i+1}",
+                min_value=0.0,
+                value=float([4000, 4500, 5000][i]),
+                key=f"capex_{i}"
+            )
+            change_nwc = st.number_input(
+                f"Change in net working capital {i+1}",
+                value=float([500, 600, 700][i]),
+                key=f"nwc_{i}",
+                help="An increase in NWC is entered as a positive number."
+            )
+
+        with c:
+            tax_rate = st.number_input(
+                f"Effective tax rate (%) {i+1}",
+                min_value=0.0,
+                max_value=100.0,
+                value=29.0,
+                key=f"tax_{i}"
+            )
+            equity = st.number_input(
+                f"Shareholders' equity {i+1}",
+                min_value=0.0,
+                value=float([60000, 65000, 70000][i]),
+                key=f"equity_{i}"
+            )
+            assets = st.number_input(
+                f"Total assets {i+1}",
+                min_value=0.0,
+                value=float([100000, 110000, 120000][i]),
+                key=f"assets_{i}"
+            )
+
+        financials[i] = {
+            "revenue": revenue,
+            "ebit": ebit,
+            "net_income": net_income,
+            "depreciation": depreciation,
+            "capex": capex,
+            "change_nwc": change_nwc,
+            "tax_rate": tax_rate,
+            "equity": equity,
+            "assets": assets
+        }
+
+    st.divider()
+    st.subheader("Valuation assumptions")
+
+    a, b, c = st.columns(3)
+
+    with a:
+        conservative_growth = st.number_input(
+            "Conservative FCFF growth (%)",
+            value=3.0,
+            min_value=-20.0,
+            max_value=50.0
+        )
+        base_growth = st.number_input(
+            "Base FCFF growth (%)",
+            value=7.0,
+            min_value=-20.0,
+            max_value=50.0
+        )
+        optimistic_growth = st.number_input(
+            "Optimistic FCFF growth (%)",
+            value=11.0,
+            min_value=-20.0,
+            max_value=50.0
+        )
+
+    with b:
+        conservative_wacc = st.number_input(
+            "Conservative WACC (%)",
+            value=17.0,
+            min_value=1.0,
+            max_value=50.0
+        )
+        base_wacc = st.number_input(
+            "Base WACC (%)",
+            value=15.0,
+            min_value=1.0,
+            max_value=50.0
+        )
+        optimistic_wacc = st.number_input(
+            "Optimistic WACC (%)",
+            value=13.0,
+            min_value=1.0,
+            max_value=50.0
+        )
+
+    with c:
+        terminal_growth = st.number_input(
+            "Terminal growth (%)",
+            value=4.0,
+            min_value=0.0,
+            max_value=10.0
+        )
+        historical_pe = st.number_input(
+            "Historical normal P/E (optional; 0 = unavailable)",
+            min_value=0.0,
+            value=0.0
+        )
         sector_pe = st.number_input(
-            "Sector Median P/E",
+            "Sector comparable P/E (optional; 0 = unavailable)",
             min_value=0.0,
             value=0.0
         )
 
-    peer_pe = st.number_input(
-        "Comparable Companies' Median P/E",
-        min_value=0.0,
-        value=0.0
-    )
-
-    st.divider()
-    st.subheader("2. Three Years of Financial Data")
-
     st.caption(
-        "Enter all financial amounts in PKR million. "
-        "Use consistent accounting periods and definitions."
-    )
-
-    years = ["Latest Year", "Previous Year", "Two Years Ago"]
-
-    financial_inputs = {}
-
-    for year in years:
-
-        st.markdown(f"**{year}**")
-
-        c1, c2, c3 = st.columns(3)
-
-        with c1:
-            ebit = st.number_input(
-                f"{year}: EBIT",
-                value=200.0,
-                key=f"{year}_ebit"
-            )
-
-            tax = st.number_input(
-                f"{year}: Effective Tax Rate (%)",
-                min_value=0.0,
-                max_value=100.0,
-                value=29.0,
-                key=f"{year}_tax"
-            )
-
-        with c2:
-            depreciation = st.number_input(
-                f"{year}: Depreciation and Amortization",
-                min_value=0.0,
-                value=30.0,
-                key=f"{year}_da"
-            )
-
-            capex = st.number_input(
-                f"{year}: Capital Expenditure",
-                min_value=0.0,
-                value=40.0,
-                key=f"{year}_capex"
-            )
-
-        with c3:
-            change_nwc = st.number_input(
-                f"{year}: Increase in Net Working Capital",
-                value=5.0,
-                key=f"{year}_nwc",
-                help="Enter a decrease as a negative number."
-            )
-
-            financial_inputs[year] = {
-                "ebit": ebit,
-                "tax": tax,
-                "da": depreciation,
-                "capex": capex,
-                "nwc": change_nwc
-            }
-
-    st.divider()
-    st.subheader("3. Latest Financial Position")
-
-    c1, c2, c3 = st.columns(3)
-
-    with c1:
-        net_income = st.number_input(
-            "Latest Net Income (PKR million)",
-            value=150.0
-        )
-
-        previous_net_income = st.number_input(
-            "Previous Net Income (PKR million)",
-            value=130.0
-        )
-
-        revenue = st.number_input(
-            "Latest Revenue (PKR million)",
-            min_value=0.0,
-            value=1200.0
-        )
-
-        previous_revenue = st.number_input(
-            "Previous Revenue (PKR million)",
-            min_value=0.0,
-            value=1100.0
-        )
-
-    with c2:
-        equity = st.number_input(
-            "Latest Shareholders' Equity",
-            min_value=0.01,
-            value=800.0
-        )
-
-        previous_equity = st.number_input(
-            "Previous Shareholders' Equity",
-            min_value=0.01,
-            value=750.0
-        )
-
-        assets = st.number_input(
-            "Latest Total Assets",
-            min_value=0.01,
-            value=1500.0
-        )
-
-        previous_assets = st.number_input(
-            "Previous Total Assets",
-            min_value=0.01,
-            value=1400.0
-        )
-
-    with c3:
-        current_assets = st.number_input(
-            "Current Assets",
-            min_value=0.0,
-            value=500.0
-        )
-
-        current_liabilities = st.number_input(
-            "Current Liabilities",
-            min_value=0.0,
-            value=300.0
-        )
-
-        debt = st.number_input(
-            "Interest-Bearing Debt",
-            min_value=0.0,
-            value=200.0
-        )
-
-        cash = st.number_input(
-            "Cash and Cash Equivalents",
-            min_value=0.0,
-            value=100.0
-        )
-
-    interest_expense = st.number_input(
-        "Annual Interest Expense (PKR million)",
-        min_value=0.0,
-        value=20.0
-    )
-
-    st.divider()
-    st.subheader("4. DCF Assumptions")
-
-    c1, c2, c3 = st.columns(3)
-
-    with c1:
-        base_growth = st.number_input(
-            "Base FCFF Growth (%)",
-            min_value=-20.0,
-            max_value=50.0,
-            value=8.0
-        )
-
-        wacc = st.number_input(
-            "Base WACC (%)",
-            min_value=1.0,
-            max_value=50.0,
-            value=15.0
-        )
-
-    with c2:
-        terminal_growth = st.number_input(
-            "Terminal Growth (%)",
-            min_value=0.0,
-            max_value=10.0,
-            value=5.0
-        )
-
-        mos = st.slider(
-            "Margin of Safety (%)",
-            10,
-            50,
-            25,
-            step=5
-        )
-
-    with c3:
-        dcf_weight = st.slider(
-            "DCF Weight in Blended Valuation (%)",
-            50,
-            100,
-            70,
-            step=5
-        )
-
-    st.divider()
-    st.subheader("5. Business Quality Assessment")
-
-    st.caption(
-        "Answer using evidence from annual reports, industry research "
-        "and company performance. Do not guess."
-    )
-
-    c1, c2 = st.columns(2)
-
-    with c1:
-        moat = st.selectbox(
-            "Does the company have a competitive advantage?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        pricing = st.selectbox(
-            "Does it have pricing power?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        demand = st.selectbox(
-            "Is customer demand strong?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        market_position = st.selectbox(
-            "Is its market position consistent?",
-            ["Unknown", "Yes", "No"]
-        )
-
-    with c2:
-        market_share_decline = st.selectbox(
-            "Is market share declining?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        margin_decline = st.selectbox(
-            "Are profit margins deteriorating?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        revenue_decline = st.selectbox(
-            "Is revenue declining repeatedly?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        debt_pressure = st.selectbox(
-            "Is debt pressure increasing?",
-            ["Unknown", "Yes", "No"]
-        )
-
-        cashflow_decline = st.selectbox(
-            "Is cash flow deteriorating?",
-            ["Unknown", "Yes", "No"]
-        )
-
-    governance = st.selectbox(
-        "Are there serious governance concerns?",
-        ["Unknown", "Yes", "No"]
-    )
-
-    regulatory = st.selectbox(
-        "Are there serious regulatory or legal concerns?",
-        ["Unknown", "Yes", "No"]
+        "Historical and sector P/E must be based on comparable, "
+        "reliable information. Do not enter arbitrary multiples."
     )
 
     submitted = st.form_submit_button(
-        "Analyze Company",
+        "Analyze company",
         type="primary",
         use_container_width=True
     )
@@ -712,197 +439,411 @@ with st.form("analysis_form"):
 
 if submitted:
 
-    fcff_values = []
+    errors = []
 
-    for year in years:
+    if not company.strip() or not ticker.strip():
+        errors.append("Company name and ticker are required.")
 
-        item = financial_inputs[year]
+    if price <= 0:
+        errors.append("Share price must be greater than zero.")
 
-        fcff = calculate_fcff(
-            item["ebit"],
-            item["tax"],
-            item["da"],
-            item["capex"],
-            item["nwc"]
+    if shares <= 0:
+        errors.append("Shares must be greater than zero.")
+
+    if base_wacc <= terminal_growth:
+        errors.append("Base WACC must be greater than terminal growth.")
+
+    if conservative_wacc <= terminal_growth:
+        errors.append("Conservative WACC must be greater than terminal growth.")
+
+    if optimistic_wacc <= terminal_growth:
+        errors.append("Optimistic WACC must be greater than terminal growth.")
+
+    if not (
+        conservative_growth <= base_growth <= optimistic_growth
+    ):
+        errors.append(
+            "Growth assumptions must be ordered from conservative to optimistic."
         )
 
-        fcff_values.append(fcff)
+    if errors:
+        for error in errors:
+            st.error(error)
 
-    # Average only positive and negative actual annual FCFF values.
-    average_fcff = float(np.mean(fcff_values))
+    else:
 
-    data = {
-        "price": price,
-        "shares": shares,
-        "net_income": net_income,
-        "previous_net_income": previous_net_income,
-        "revenue": revenue,
-        "previous_revenue": previous_revenue,
-        "equity": equity,
-        "previous_equity": previous_equity,
-        "assets": assets,
-        "previous_assets": previous_assets,
-        "current_assets": current_assets,
-        "current_liabilities": current_liabilities,
-        "debt": debt,
-        "cash": cash,
-        "dividend": dividend,
-        "earnings_growth": earnings_growth,
-        "ebit": financial_inputs["Latest Year"]["ebit"],
-        "interest_expense": interest_expense
-    }
+        # -------------------------------------------------
+        # Calculate FCFF for each year
+        # -------------------------------------------------
 
-    ratios = calculate_ratios(data, average_fcff)
+        fcff_values = []
 
-    score, coverage, score_rows = fundamental_score(ratios)
+        for i in range(3):
+            f = financials[i]
 
-    strengths, deterioration, critical_issues = assess_business_thesis({
-        "moat": moat,
-        "pricing": pricing,
-        "demand": demand,
-        "market_position": market_position,
-        "market_share_decline": market_share_decline,
-        "margin_decline": margin_decline,
-        "revenue_decline": revenue_decline,
-        "debt_pressure": debt_pressure,
-        "cashflow_decline": cashflow_decline,
-        "governance": governance,
-        "regulatory": regulatory
-    })
+            fcff = calculate_fcff(
+                f["ebit"],
+                f["tax_rate"],
+                f["depreciation"],
+                f["capex"],
+                f["change_nwc"]
+            )
 
-    # DCF and relative valuation
-    dcf_scenarios = {}
-    relative_value = None
-    blended_value = None
-    zones = None
+            fcff_values.append(fcff)
 
-    if sector == "Non-Financial Company":
+        normalized_fcff = median(fcff_values)
 
-        # Conservative scenario
-        conservative = calculate_dcf(
-            average_fcff,
-            shares,
-            cash,
-            debt,
-            base_growth - 3,
-            wacc + 2,
-            terminal_growth
+        latest = financials[2]
+        previous = financials[1]
+        oldest = financials[0]
+
+        # -------------------------------------------------
+        # Ratios
+        # -------------------------------------------------
+
+        average_equity = (
+            latest["equity"] + previous["equity"]
+        ) / 2
+
+        average_assets = (
+            latest["assets"] + previous["assets"]
+        ) / 2
+
+        eps = latest["net_income"] / shares
+
+        pe = div(price, eps)
+
+        roe = div(latest["net_income"], average_equity)
+
+        roa = div(latest["net_income"], average_assets)
+
+        margin = div(
+            latest["net_income"],
+            latest["revenue"]
         )
 
-        # Base scenario
-        base = calculate_dcf(
-            average_fcff,
-            shares,
-            cash,
-            debt,
-            base_growth,
-            wacc,
-            terminal_growth
+        revenue_growth = pct_change(
+            latest["revenue"],
+            previous["revenue"]
         )
 
-        # Optimistic scenario
-        optimistic = calculate_dcf(
-            average_fcff,
-            shares,
-            cash,
-            debt,
-            base_growth + 3,
-            wacc - 1,
-            terminal_growth
+        profit_growth = pct_change(
+            latest["net_income"],
+            previous["net_income"]
         )
 
-        dcf_scenarios = {
-            "Conservative": conservative,
-            "Base": base,
-            "Optimistic": optimistic
-        }
+        dividend_yield = div(dividend, price)
 
-        relative_value, multiples = get_relative_valuation(
-            ratios["EPS"],
-            historical_pe if historical_pe > 0 else None,
-            sector_pe if sector_pe > 0 else None,
-            peer_pe if peer_pe > 0 else None
-        )
+        earnings_growth = None
 
-        if base is not None:
+        if oldest["net_income"] > 0 and latest["net_income"] > 0:
+            earnings_growth = (
+                (latest["net_income"] / oldest["net_income"]) ** 0.5 - 1
+            ) * 100
 
-            dcf_value = base["per_share"]
+        peg = None
 
-            if relative_value is not None:
+        if pe is not None and earnings_growth is not None and earnings_growth > 0:
+            peg = pe / earnings_growth
 
-                weight = dcf_weight / 100
+        pegy = None
 
+        if (
+            peg is not None
+            and dividend_yield is not None
+        ):
+            pegy = pe / (
+                earnings_growth + dividend_yield * 100
+            )
+
+        # -------------------------------------------------
+        # Fundamental score with weights
+        # -------------------------------------------------
+
+        score_items = [
+            (
+                "ROE",
+                roe,
+                20,
+                lambda x: x >= 0.15,
+                "Target ROE >= 15%"
+            ),
+            (
+                "ROA",
+                roa,
+                10,
+                lambda x: x >= 0.05,
+                "Target ROA >= 5%"
+            ),
+            (
+                "Net profit margin",
+                margin,
+                15,
+                lambda x: x >= 0.10,
+                "Target margin >= 10%"
+            ),
+            (
+                "Revenue growth",
+                None if revenue_growth is None else revenue_growth / 100,
+                15,
+                lambda x: x > 0,
+                "Positive revenue growth preferred"
+            ),
+            (
+                "Profit growth",
+                None if profit_growth is None else profit_growth / 100,
+                15,
+                lambda x: x > 0,
+                "Positive profit growth preferred"
+            ),
+            (
+                "FCFF",
+                normalized_fcff,
+                15,
+                lambda x: x > 0,
+                "Positive normalized FCFF preferred"
+            ),
+            (
+                "Debt burden",
+                div(debt, latest["equity"]),
+                10,
+                lambda x: x <= 1,
+                "Debt/equity <= 1 used as a basic screening threshold"
+            )
+        ]
+
+        score, score_detail = weighted_score(score_items)
+
+        # -------------------------------------------------
+        # DCF scenarios
+        # -------------------------------------------------
+
+        scenarios = {}
+
+        if sector == "Non-financial company":
+
+            scenarios["Conservative"] = calculate_dcf(
+                normalized_fcff,
+                conservative_growth,
+                conservative_wacc,
+                terminal_growth,
+                cash,
+                debt,
+                shares
+            )
+
+            scenarios["Base"] = calculate_dcf(
+                normalized_fcff,
+                base_growth,
+                base_wacc,
+                terminal_growth,
+                cash,
+                debt,
+                shares
+            )
+
+            scenarios["Optimistic"] = calculate_dcf(
+                normalized_fcff,
+                optimistic_growth,
+                optimistic_wacc,
+                terminal_growth,
+                cash,
+                debt,
+                shares
+            )
+
+        # -------------------------------------------------
+        # Relative valuation
+        # -------------------------------------------------
+
+        normalized_eps = median([
+            financials[0]["net_income"] / shares,
+            financials[1]["net_income"] / shares,
+            financials[2]["net_income"] / shares
+        ])
+
+        valid_multiples = [
+            x for x in [historical_pe, sector_pe]
+            if x > 0
+        ]
+
+        relative_value = None
+
+        if normalized_eps > 0 and valid_multiples:
+            relative_value = normalized_eps * median(valid_multiples)
+
+        # -------------------------------------------------
+        # Blended valuation
+        # -------------------------------------------------
+
+        base_dcf = scenarios.get("Base")
+
+        blended_value = None
+
+        if base_dcf is not None:
+
+            if relative_value is not None and relative_value > 0:
+
+                # Equal weighting is a starting assumption,
+                # not a universal rule.
                 blended_value = (
-                    dcf_value * weight
-                    + relative_value * (1 - weight)
+                    base_dcf["value_per_share"] * 0.60
+                    + relative_value * 0.40
                 )
 
             else:
-                blended_value = dcf_value
+                blended_value = base_dcf["value_per_share"]
 
-            zones = calculate_price_zones(
-                blended_value,
-                mos
+        zones = build_price_zones(blended_value, mos)
+
+        price_assessment = get_price_assessment(price, zones)
+
+        # -------------------------------------------------
+        # Fundamental deterioration warnings
+        # -------------------------------------------------
+
+        warnings = []
+
+        if latest["net_income"] < 0:
+            warnings.append("Latest year shows a net loss.")
+
+        if latest["revenue"] < previous["revenue"]:
+            warnings.append("Revenue declined in the latest year.")
+
+        if (
+            latest["net_income"] < previous["net_income"]
+            and previous["net_income"] < oldest["net_income"]
+        ):
+            warnings.append("Profit has declined for two consecutive years.")
+
+        if fcff_values[-1] < 0:
+            warnings.append("Latest year's FCFF is negative.")
+
+        if fcff_values[-1] < 0 and fcff_values[-2] < 0:
+            warnings.append("FCFF was negative for two consecutive years.")
+
+        if roe is not None and roe < 0.08:
+            warnings.append("ROE is below 8%.")
+
+        if normalized_fcff <= 0:
+            warnings.append(
+                "Normalized FCFF is zero or negative; DCF valuation is unavailable."
             )
 
-    # Save results
-    st.session_state["v3_result"] = {
-        "company": company,
-        "ticker": ticker,
-        "sector": sector,
-        "price": price,
-        "fcff_values": fcff_values,
-        "average_fcff": average_fcff,
-        "ratios": ratios,
-        "score": score,
-        "coverage": coverage,
-        "score_rows": score_rows,
-        "scenarios": dcf_scenarios,
-        "relative_value": relative_value,
-        "blended_value": blended_value,
-        "zones": zones,
-        "strengths": strengths,
-        "deterioration": deterioration,
-        "critical_issues": critical_issues,
-        "growth": base_growth,
-        "wacc": wacc,
-        "terminal_growth": terminal_growth,
-        "dcf_weight": dcf_weight
-    }
+        if relative_value is None:
+            warnings.append(
+                "Relative valuation is unavailable. Historical and sector P/E were not both sufficiently supplied."
+            )
+
+        # -------------------------------------------------
+        # Save result
+        # -------------------------------------------------
+
+        st.session_state["result"] = {
+            "company": company,
+            "ticker": ticker,
+            "sector": sector,
+            "price": price,
+            "fcff": fcff_values,
+            "normalized_fcff": normalized_fcff,
+            "ratios": {
+                "EPS": eps,
+                "P/E": pe,
+                "ROE": roe,
+                "ROA": roa,
+                "Net profit margin": margin,
+                "Revenue growth": revenue_growth,
+                "Profit growth": profit_growth,
+                "Dividend yield": dividend_yield,
+                "PEG": peg,
+                "PEGY": pegy
+            },
+            "score": score,
+            "score_detail": score_detail,
+            "scenarios": scenarios,
+            "relative_value": relative_value,
+            "blended_value": blended_value,
+            "zones": zones,
+            "price_assessment": price_assessment,
+            "warnings": warnings,
+            "normalized_eps": normalized_eps
+            "sensitivity_wacc": base_wacc,
+            "sensitivity_growth": base_growth,
+            "sensitivity_terminal": terminal_growth,
+            "sensitivity_cash": cash,
+            "sensitivity_debt": debt,
+            "sensitivity_shares": shares
+        }
 
 
 # =========================================================
-# DISPLAY RESULTS
+# RESULTS
 # =========================================================
 
-if "v3_result" in st.session_state:
+if "result" in st.session_state:
 
-    result = st.session_state["v3_result"]
+    result = st.session_state["result"]
 
     st.divider()
-
     st.header(
-        f"Analysis: {result['company']} ({result['ticker']})"
+        f"2. Results: {result['company']} ({result['ticker']})"
     )
 
-    st.metric(
-        "Current Share Price",
-        money(result["price"])
+    a, b, c = st.columns(3)
+
+    a.metric("Current price", f"PKR {result['price']:,.2f}")
+
+    if result["score"] is not None:
+        b.metric("Fundamental score", f"{result['score']:.1f}/100")
+    else:
+        b.metric("Fundamental score", "N/A")
+
+    c.metric("Price assessment", result["price_assessment"])
+
+    # -----------------------------------------------------
+    # RATIOS
+    # -----------------------------------------------------
+
+    st.subheader("Financial ratios")
+
+    ratio_rows = []
+
+    for name, value in result["ratios"].items():
+
+        if name in [
+            "ROE",
+            "ROA",
+            "Net profit margin",
+            "Dividend yield"
+        ]:
+            display_value = fmt_pct(
+                value * 100 if value is not None else None
+            )
+        elif name in ["Revenue growth", "Profit growth"]:
+            display_value = fmt_pct(value)
+        else:
+            display_value = fmt(value)
+
+        ratio_rows.append({
+            "Metric": name,
+            "Result": display_value
+        })
+
+    st.dataframe(
+        pd.DataFrame(ratio_rows),
+        use_container_width=True,
+        hide_index=True
     )
 
     # -----------------------------------------------------
     # FCFF
     # -----------------------------------------------------
 
-    st.subheader("1. Three-Year FCFF Calculation")
+    st.subheader("Three-year FCFF analysis")
 
     fcff_table = pd.DataFrame({
-        "Financial Year": [
-            "Latest Year",
-            "Previous Year",
-            "Two Years Ago"
-        ],
-        "Calculated FCFF (PKR million)": result["fcff_values"]
+        "Year": ["Oldest", "Middle", "Latest"],
+        "Calculated FCFF (PKR million)": result["fcff"]
     })
 
     st.dataframe(
@@ -912,121 +853,69 @@ if "v3_result" in st.session_state:
     )
 
     st.metric(
-        "Average FCFF",
-        f"{result['average_fcff']:,.2f} million"
+        "Normalized FCFF",
+        f"PKR {result['normalized_fcff']:,.2f} million"
     )
 
     st.caption(
-        "FCFF = EBIT × (1 − tax rate) + depreciation "
-        "− capital expenditure − increase in net working capital."
-    )
-
-    if any(x <= 0 for x in result["fcff_values"]):
-        st.warning(
-            "At least one year has zero or negative FCFF. "
-            "The average may not represent sustainable cash generation. "
-            "Investigate the reason before relying on DCF."
-        )
-
-    # -----------------------------------------------------
-    # RATIOS
-    # -----------------------------------------------------
-
-    st.subheader("2. Financial Ratios")
-
-    rows = []
-
-    for name, value in result["ratios"].items():
-
-        if name in [
-            "ROE", "ROA", "Net Margin", "Dividend Yield"
-        ]:
-            display = percentage(
-                value * 100 if value is not None else None
-            )
-
-        elif name in [
-            "Revenue Growth", "Profit Growth"
-        ]:
-            display = percentage(value)
-
-        else:
-            display = (
-                f"{value:,.2f}"
-                if value is not None else "N/A"
-            )
-
-        rows.append([name, display])
-
-    st.dataframe(
-        pd.DataFrame(rows, columns=["Metric", "Result"]),
-        use_container_width=True,
-        hide_index=True
+        "The median of three years is used to reduce the effect of an unusual year. "
+        "This is a simple normalization method, not a substitute for reviewing "
+        "the reasons behind unusual cash flows."
     )
 
     # -----------------------------------------------------
     # SCORE
     # -----------------------------------------------------
 
-    st.subheader("3. Weighted Fundamental Score")
+    st.subheader("Weighted fundamental score")
 
     if result["score"] is not None:
 
-        st.metric(
-            "Fundamental Score",
-            f"{result['score']:.1f}/100"
-        )
+        st.progress(int(result["score"]))
 
-        st.metric(
-            "Data Coverage",
-            f"{result['coverage']}/100"
-        )
+        st.write(f"**{result['score']:.1f}/100**")
 
         st.dataframe(
-            pd.DataFrame(result["score_rows"]),
+            pd.DataFrame(result["score_detail"]),
             use_container_width=True,
             hide_index=True
         )
 
-        if result["coverage"] < 80:
-            st.warning(
-                "Data coverage is below 80%. The score is based on "
-                "incomplete information and should be treated cautiously."
-            )
-
-    else:
-        st.warning("Insufficient data to calculate a score.")
-
-    st.caption(
-        "The score is a weighted screening tool. It is not a probability "
-        "of investment success and does not measure every aspect of business quality."
-    )
+        st.caption(
+            "This score uses screening thresholds, not a complete business-quality "
+            "or competitive-advantage assessment. Missing metrics are excluded."
+        )
 
     # -----------------------------------------------------
-    # DCF SCENARIOS
+    # DCF
     # -----------------------------------------------------
 
     st.divider()
-    st.subheader("4. DCF Valuation Scenarios")
+    st.subheader("3. DCF valuation")
 
-    if result["sector"] != "Non-Financial Company":
+    if result["sector"] != "Non-financial company":
 
         st.warning(
             "Ordinary FCFF DCF is not applied to banks or REITs. "
-            "Use sector-specific valuation methods."
+            "They require sector-specific valuation methods."
         )
 
     else:
 
         scenario_rows = []
 
-        for name, value in result["scenarios"].items():
+        for name, data in result["scenarios"].items():
 
             scenario_rows.append({
                 "Scenario": name,
-                "Intrinsic Value Per Share": (
-                    round(value["per_share"], 2)
-                    if value is not None else None
+                "Intrinsic value per share": (
+                    data["value_per_share"] if data else None
+                ),
+                "Enterprise value (PKR million)": (
+                    data["enterprise_value"] if data else None
+                ),
+                "Terminal value share (%)": (
+                    data["terminal_share"] if data else None
                 )
             })
 
@@ -1036,316 +925,201 @@ if "v3_result" in st.session_state:
             hide_index=True
         )
 
-        if result["blended_value"] is not None:
+        if result["scenarios"]["Base"]:
 
-            st.metric(
-                "Blended Fair Value",
-                money(result["blended_value"])
+            base = result["scenarios"]["Base"]
+
+            a, b, c = st.columns(3)
+
+            a.metric(
+                "Base DCF value",
+                f"PKR {base['value_per_share']:,.2f}"
             )
 
-            st.metric(
-                "Relative P/E Value",
-                money(result["relative_value"])
+            b.metric(
+                "Relative value",
+                (
+                    f"PKR {result['relative_value']:,.2f}"
+                    if result["relative_value"] is not None
+                    else "Not available"
+                )
             )
 
-            st.caption(
-                f"DCF weight: {result['dcf_weight']}%. "
-                f"Relative valuation weight: {100-result['dcf_weight']}%."
+            c.metric(
+                "Blended value",
+                (
+                    f"PKR {result['blended_value']:,.2f}"
+                    if result["blended_value"] is not None
+                    else "Not available"
+                )
             )
 
-            # -------------------------------------------------
-            # SENSITIVITY ANALYSIS
-            # -------------------------------------------------
+            if base["terminal_share"] is not None and base["terminal_share"] > 75:
+                st.warning(
+                    "More than 75% of enterprise value comes from terminal value. "
+                    "The DCF is highly sensitive to long-term assumptions."
+                )
 
-            st.subheader("5. DCF Sensitivity Analysis")
+       # -----------------------------------------------------
+    # SENSITIVITY
+    # -----------------------------------------------------
 
-            sensitivity = []
+    st.subheader("4. DCF sensitivity analysis")
 
-            for growth in [
-                result["growth"] - 2,
-                result["growth"],
-                result["growth"] + 2
+    if result["sector"] == "Non-financial company":
+
+        center_wacc = result["sensitivity_wacc"]
+        center_growth = result["sensitivity_growth"]
+        center_terminal = result["sensitivity_terminal"]
+
+        sensitivity_rows = []
+
+        for w in [
+            center_wacc - 2,
+            center_wacc - 1,
+            center_wacc,
+            center_wacc + 1,
+            center_wacc + 2
+        ]:
+
+            row = {"WACC": f"{w:.1f}%"}
+
+            for g in [
+                center_growth - 2,
+                center_growth - 1,
+                center_growth,
+                center_growth + 1,
+                center_growth + 2
             ]:
 
-                row = {"FCFF Growth": f"{growth:.1f}%"}
+                sensitivity = calculate_dcf(
+                    result["normalized_fcff"],
+                    g,
+                    w,
+                    center_terminal,
+                    result["sensitivity_cash"],
+                    result["sensitivity_debt"],
+                    result["sensitivity_shares"]
+                )
 
-                for discount in [
-                    result["wacc"] - 2,
-                    result["wacc"],
-                    result["wacc"] + 2
-                ]:
+                row[f"Growth {g:.1f}%"] = (
+                    round(sensitivity["value_per_share"], 2)
+                    if sensitivity else None
+                )
 
-                    value = calculate_dcf(
-                        result["average_fcff"],
-                        shares,
-                        cash,
-                        debt,
-                        growth,
-                        discount,
-                        result["terminal_growth"]
-                    )
-
-                    row[f"WACC {discount:.1f}%"] = (
-                        round(value["per_share"], 2)
-                        if value is not None else None
-                    )
-
-                sensitivity.append(row)
-
-            st.dataframe(
-                pd.DataFrame(sensitivity),
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.caption(
-                "This table shows how the DCF estimate changes when "
-                "growth and discount-rate assumptions change."
-            )
-
-        else:
-            st.error(
-                "DCF valuation unavailable. Check FCFF and assumptions."
-            )
-
-    # -----------------------------------------------------
-    # PRICE ZONES
-    # -----------------------------------------------------
-
-    st.divider()
-    st.subheader("6. Price Zones")
-
-    if result["zones"] is not None:
-
-        zones = result["zones"]
-
-        zone_table = pd.DataFrame([
-            ["Strong Buy", zones["strong_buy"]],
-            ["Accumulate", zones["accumulate"]],
-            ["Fair Value / Hold", zones["hold"]],
-            ["Avoid New Buying", zones["avoid"]],
-            ["Review Selling", zones["review_sell"]]
-        ], columns=["Zone", "Price (PKR)"])
-
-        zone_table["Price (PKR)"] = zone_table["Price (PKR)"].map(
-            lambda x: f"{x:,.2f}"
-        )
+            sensitivity_rows.append(row)
 
         st.dataframe(
-            zone_table,
+            pd.DataFrame(sensitivity_rows),
             use_container_width=True,
             hide_index=True
         )
 
-        assessment = price_assessment(
-            result["price"],
-            zones
+        st.caption(
+            "Sensitivity analysis uses the actual base-case assumptions "
+            "entered for this company."
+        )
+    # -----------------------------------------------------
+    # PRICE ZONES
+    # -----------------------------------------------------
+
+    st.subheader("5. Price zones")
+
+    if result["zones"]:
+
+        zone_rows = [
+            {"Zone": key, "Price (PKR)": value}
+            for key, value in result["zones"].items()
+        ]
+
+        st.dataframe(
+            pd.DataFrame(zone_rows),
+            use_container_width=True,
+            hide_index=True
         )
 
-        st.info(f"Valuation Assessment: **{assessment}**")
+        st.info(
+            "Price zones are based on the blended valuation, where available. "
+            "The margin-of-safety thresholds are policy choices and need backtesting."
+        )
 
     else:
-        st.warning("Price zones cannot be calculated.")
+        st.warning("A reliable positive intrinsic value could not be calculated.")
 
     # -----------------------------------------------------
-    # BUSINESS QUALITY
+    # SELLING CHECKS
     # -----------------------------------------------------
 
     st.divider()
-    st.subheader("7. Business Quality and Competitive Advantage")
+    st.subheader("6. Separate selling checks")
 
-    if result["strengths"]:
+    st.markdown("**Valuation-based warning**")
 
-        st.write("**Positive business characteristics reported:**")
-
-        for item in result["strengths"]:
-            st.write(f"- {item}")
-
+    if (
+        result["blended_value"] is not None
+        and result["price"] > result["blended_value"] * 1.30
+    ):
+        st.warning(
+            "The current price is more than 30% above the estimated blended value. "
+            "Review valuation and position size."
+        )
     else:
-        st.write("No competitive advantages were confirmed.")
+        st.write(
+            "The available valuation does not trigger the 30% overvaluation warning."
+        )
 
-    if result["deterioration"]:
+    st.markdown("**Fundamental deterioration warnings**")
 
-        st.warning("**Potential business deterioration:**")
-
-        for item in result["deterioration"]:
-            st.write(f"- {item}")
-
+    if result["warnings"]:
+        for warning in result["warnings"]:
+            st.warning(warning)
     else:
-        st.write("No deterioration was reported in the selected checks.")
-
-    if result["critical_issues"]:
-
-        st.error("**Critical issues requiring investigation:**")
-
-        for item in result["critical_issues"]:
-            st.write(f"- {item}")
-
-    # -----------------------------------------------------
-    # SEPARATE SELLING ASSESSMENTS
-    # -----------------------------------------------------
-
-    st.divider()
-    st.subheader("8. Separate Selling Assessments")
-
-    valuation_sell = (
-        result["zones"] is not None
-        and result["price"] > result["zones"]["review_sell"]
-    )
-
-    thesis_sell = (
-        len(result["deterioration"]) >= 2
-        or len(result["critical_issues"]) >= 1
-    )
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        st.markdown("**Valuation-based selling review**")
-
-        if valuation_sell:
-            st.warning(
-                "The share price is significantly above the estimated "
-                "fair value. Review whether the valuation leaves enough upside."
-            )
-        else:
-            st.write(
-                "The current valuation does not trigger this selling threshold."
-            )
-
-    with col2:
-
-        st.markdown("**Fundamental-based selling review**")
-
-        if thesis_sell:
-            st.error(
-                "Multiple deterioration signals or a critical issue were reported. "
-                "Reassess the original investment thesis."
-            )
-        else:
-            st.write(
-                "The entered information does not trigger the fundamental "
-                "deterioration threshold."
-            )
+        st.success(
+            "No warning was triggered by the limited fundamental checks."
+        )
 
     st.caption(
-        "These are review triggers, not automatic sell orders. "
-        "Confirm the underlying facts before making a decision."
+        "These checks do not establish that a company's competitive advantage "
+        "has strengthened or weakened. That requires additional industry, "
+        "competitor, management and business research."
     )
 
     # -----------------------------------------------------
-    # AI EXPLANATION
+    # DATA QUALITY
     # -----------------------------------------------------
 
     st.divider()
-    st.subheader("9. AI Explanation")
+    st.subheader("7. Data and model limitations")
 
-    if st.button("Generate AI Explanation"):
-
-        try:
-            api_key = st.secrets.get("GROQ_API_KEY", "")
-            model = st.secrets.get(
-                "GROQ_MODEL",
-                "openai/gpt-oss-120b"
-            )
-        except Exception:
-            api_key = ""
-            model = "openai/gpt-oss-120b"
-
-        if not api_key:
-            st.error("Configure GROQ_API_KEY in Streamlit Secrets.")
-
-        elif Groq is None:
-            st.error("Install the Groq package in requirements.txt.")
-
-        else:
-
-            try:
-
-                client = Groq(api_key=api_key)
-
-                prompt = f"""
-Analyze the following PSX company information.
-
-Company: {result['company']}
-Ticker: {result['ticker']}
-Sector: {result['sector']}
-
-Current price: {result['price']}
-
-FCFF values: {result['fcff_values']}
-Average FCFF: {result['average_fcff']}
-
-Financial ratios: {result['ratios']}
-
-Fundamental score: {result['score']}
-Data coverage: {result['coverage']}
-
-DCF scenarios: {result['scenarios']}
-Relative valuation: {result['relative_value']}
-Blended fair value: {result['blended_value']}
-
-Business strengths: {result['strengths']}
-Deterioration signals: {result['deterioration']}
-Critical issues: {result['critical_issues']}
-
-Rules:
-- Do not invent or change figures.
-- Do not recalculate intrinsic value.
-- Explain assumptions and risks.
-- Separate valuation risk from business deterioration.
-- Explain missing information.
-- Do not give guaranteed buy or sell instructions.
-- Use simple English suitable for a beginner.
-"""
-
-                with st.spinner("Generating explanation..."):
-
-                    response = client.chat.completions.create(
-                        model=model,
-                        messages=[
-                            {
-                                "role": "system",
-                                "content": (
-                                    "You are a careful PSX financial research "
-                                    "assistant. Explain results objectively."
-                                )
-                            },
-                            {
-                                "role": "user",
-                                "content": prompt
-                            }
-                        ],
-                        temperature=0.2,
-                        max_tokens=1500
-                    )
-
-                st.markdown(
-                    response.choices[0].message.content
-                )
-
-            except Exception as error:
-                st.error(f"AI error: {error}")
-
-    # -----------------------------------------------------
-    # RESET
-    # -----------------------------------------------------
+    st.write(
+        "- Financial figures are manually entered and have not been independently verified."
+    )
+    st.write(
+        "- The model uses only three years of FCFF, not a full business-cycle history."
+    )
+    st.write(
+        "- Historical and sector P/E are supplied by the user."
+    )
+    st.write(
+        "- Relative valuation is based on median P/E if both multiples are provided."
+    )
+    st.write(
+        "- The fundamental score is a screening tool, not a measure of competitive advantage."
+    )
+    st.write(
+        "- The price zones have not yet been validated through historical backtesting."
+    )
 
     st.divider()
 
-    if st.button("Clear Analysis / Start Again"):
-        del st.session_state["v3_result"]
+    if st.button("Clear analysis and start again"):
+        del st.session_state["result"]
         st.rerun()
 
-
-# =========================================================
-# FOOTER
-# =========================================================
 
 st.divider()
 
 st.caption(
-    "PSX Stock Analyzer V3 | Educational research tool. "
-    "Verify company financial statements and assumptions independently."
+    "PSX Stock Analyzer | Educational research tool. "
+    "Verify all financial data against original company reports."
 )
