@@ -766,7 +766,7 @@ if submitted:
             "zones": zones,
             "price_assessment": price_assessment,
             "warnings": warnings,
-            "normalized_eps": normalized_eps
+            "normalized_eps": normalized_eps,
             "sensitivity_wacc": base_wacc,
             "sensitivity_growth": base_growth,
             "sensitivity_terminal": terminal_growth,
